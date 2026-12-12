@@ -1101,6 +1101,9 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
   const dedupeId = `reveal:${userId}`;
 
   if (fallback) {
+    // Opted out of the read fallback: only an explicit button tap delivers.
+    if (!automation.openingDmReadFallback) return;
+
     const existingReveal = await prisma.dmLog.findUnique({
       where: {
         automationId_commentId: {

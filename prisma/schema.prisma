@@ -209,6 +209,9 @@ model Automation {
   openingDmEnabled     Boolean @default(false)
   openingDmMessage     String?
   openingDmButtonLabel String?
+  // Deliver the reveal five minutes after someone reads the opening DM without
+  // tapping its button. Off means only an explicit button tap delivers it.
+  openingDmReadFallback Boolean @default(true)
   linkButtonLabel      String?
   requireFollow           Boolean @default(false)
   followPromptMessage     String?
