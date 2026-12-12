@@ -171,6 +171,7 @@ const mockAutomation = {
   openingDmEnabled: false,
   openingDmMessage: null,
   openingDmButtonLabel: null,
+  openingDmReadFallback: true,
   linkButtonLabel: null,
   publicReplyEnabled: false,
   publicReplyMessage: null,
@@ -765,6 +766,33 @@ describe("DM Worker — Full Pipeline", () => {
       "commenter_999",
       "Hey commenter_user! Here is the link: https://example.com"
     );
+  });
+
+  it("should not deliver a read fallback when the campaign turned the fallback off", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([]);
+    mockPrisma.automation.findFirst.mockResolvedValue({
+      ...mockAutomation,
+      openingDmReadFallback: false,
+      trackedLinks: [],
+    });
+
+    const processor = getProcessor();
+    await processor(
+      createMockPostbackJob({
+        instagramAccountId: "ig_456",
+        userId: "commenter_999",
+        payload: "reveal:auto_789",
+        fallback: true,
+      })
+    );
+
+    // A job enqueued before the flag was turned off must not deliver anything.
+    expect(mockPrisma.dmLog.findUnique).not.toHaveBeenCalled();
+    expect(mockPrisma.dmLog.upsert).not.toHaveBeenCalled();
+    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+    expect(mockSendDirectMessageWithButton).not.toHaveBeenCalled();
+    expect(mockSendDirectMessageWithLinkButton).not.toHaveBeenCalled();
+    expect(mockReserveWorkspaceDMSend).not.toHaveBeenCalled();
   });
 
   it("should not deliver a read fallback when the button tap already sent the reveal", async () => {
@@ -1443,6 +1471,52 @@ describe("DM Worker — DM keyword trigger", () => {
     );
     // Never a private reply — there is no comment to reply to.
     expect(mockSendPrivateReply).not.toHaveBeenCalled();
+  });
+
+  it("should deliver the reveal directly for a click-to-reveal campaign, without an opening DM", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([
+      {
+        ...dmTriggerAutomation,
+        openingDmEnabled: true,
+        openingDmMessage:
+          "Thanks for commenting! Tap the button below and I'll send you the link.",
+        openingDmButtonLabel: "Send me the link",
+        trackedLinks: [],
+      },
+    ]);
+
+    const processor = getProcessor();
+    await processor(createMockMessageJob());
+
+    // The DM already opened the conversation: no private reply, no opening DM.
+    expect(mockSendDirectMessage).toHaveBeenCalledWith(
+      META_AUTH,
+      "ig_456",
+      "commenter_999",
+      "Hey commenter_user! Here is the link: https://example.com"
+    );
+    expect(mockSendPrivateReplyWithButton).not.toHaveBeenCalled();
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+  });
+
+  it("should not reply for a paused campaign", async () => {
+    // The query filters on isActive: true, so a paused campaign is never loaded.
+    mockPrisma.automation.findMany.mockResolvedValue([]);
+
+    const processor = getProcessor();
+    await processor(createMockMessageJob());
+
+    expect(mockPrisma.automation.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          dmTriggerEnabled: true,
+          isActive: true,
+        }),
+      })
+    );
+    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+    expect(mockSendDirectMessageWithLinkButton).not.toHaveBeenCalled();
+    expect(mockSendDirectMessageWithButton).not.toHaveBeenCalled();
   });
 
   it("should not reply when the DM text matches no keyword", async () => {
