@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { Prisma } from "../app/generated/prisma/client";
 import {
+  buildCampaignLinksFromList,
   buildInitialCampaignLinks,
+  replaceCampaignLinks,
   syncCampaignLinks,
 } from "../lib/campaigns/links";
 
@@ -110,6 +112,14 @@ function save(fields: {
     workspaceId: "workspace_123",
     automationId: "automation_123",
     ...fields,
+  });
+}
+
+function replace(links: { url: string; label?: string | null }[]) {
+  return replaceCampaignLinks(fakeTx(), {
+    workspaceId: "workspace_123",
+    automationId: "automation_123",
+    links,
   });
 }
 
@@ -289,5 +299,152 @@ describe("buildInitialCampaignLinks", () => {
     expect(
       buildInitialCampaignLinks({ workspaceId: "workspace_123", primaryUrl: null })
     ).toEqual([]);
+  });
+});
+
+describe("buildCampaignLinksFromList", () => {
+  it("numbers three links in button order and keeps the first label as a placeholder", () => {
+    const links = buildCampaignLinksFromList({
+      workspaceId: "workspace_123",
+      links: [
+        { url: PRIMARY, label: "Ignored primary label" },
+        { url: SECOND, label: "  Read the guide  " },
+        { url: THIRD, label: "Third" },
+      ],
+    });
+
+    expect(links).toMatchObject([
+      {
+        workspaceId: "workspace_123",
+        label: "Primary campaign link",
+        destinationUrl: PRIMARY,
+        position: 0,
+      },
+      {
+        workspaceId: "workspace_123",
+        label: "Read the guide",
+        destinationUrl: SECOND,
+        position: 1,
+      },
+      {
+        workspaceId: "workspace_123",
+        label: "Third",
+        destinationUrl: THIRD,
+        position: 2,
+      },
+    ]);
+    expect(new Set(links.map((link) => link.slug)).size).toBe(3);
+  });
+
+  it("uses the default title for a later link left blank", () => {
+    const [, second] = buildCampaignLinksFromList({
+      workspaceId: "workspace_123",
+      links: [{ url: PRIMARY }, { url: SECOND, label: "   " }],
+    });
+
+    expect(second).toMatchObject({ label: "Open link", position: 1 });
+  });
+
+  it("throws over the three-button limit", () => {
+    expect(() =>
+      buildCampaignLinksFromList({
+        workspaceId: "workspace_123",
+        links: [PRIMARY, SECOND, THIRD, "https://example.com/fourth"].map((url) => ({ url })),
+      })
+    ).toThrow(Error);
+  });
+});
+
+describe("replaceCampaignLinks", () => {
+  it("creates three links at positions 0, 1 and 2 on a campaign that had none", async () => {
+    await replace([
+      { url: PRIMARY },
+      { url: SECOND, label: "Read the guide" },
+      { url: THIRD, label: "Third" },
+    ]);
+
+    expect(buttons()).toEqual([
+      { position: 0, label: "Primary campaign link", destinationUrl: PRIMARY },
+      { position: 1, label: "Read the guide", destinationUrl: SECOND },
+      { position: 2, label: "Third", destinationUrl: THIRD },
+    ]);
+    expect(rows.every((row) => row.workspaceId === "workspace_123")).toBe(true);
+    expect(ops.filter((op) => op === "create")).toHaveLength(3);
+  });
+
+  it("reduces three links to one and deletes exactly the two removed", async () => {
+    rows = [
+      primaryLink(),
+      secondLink(),
+      link({ id: "link_c", label: "Third", destinationUrl: THIRD, position: 2 }),
+    ];
+
+    await replace([{ url: PRIMARY }]);
+
+    expect(buttons()).toEqual([
+      { position: 0, label: "Primary campaign link", destinationUrl: PRIMARY },
+    ]);
+    expect(ops.filter((op) => op === "delete")).toHaveLength(2);
+    expect(rows.map((row) => row.id)).toEqual(["link_a"]);
+  });
+
+  it("updates the first link in place so it keeps its id, slug and clicks", async () => {
+    rows = [primaryLink()];
+
+    await replace([{ url: PRIMARY }]);
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ id: "link_a", slug: "slug_link_a" });
+    expect(ops).not.toContain("create");
+    expect(ops).not.toContain("delete");
+  });
+
+  it("deletes every link when the list is empty", async () => {
+    rows = [primaryLink(), secondLink()];
+
+    await replace([]);
+
+    expect(rows).toEqual([]);
+    expect(ops).toEqual(["read", "delete", "delete"]);
+  });
+
+  it("throws over the three-button limit without touching the links", async () => {
+    rows = [primaryLink()];
+
+    await expect(
+      replace([PRIMARY, SECOND, THIRD, "https://example.com/fourth"].map((url) => ({ url })))
+    ).rejects.toThrow(Error);
+
+    expect(ops).toEqual([]);
+    expect(rows).toHaveLength(1);
+  });
+
+  it("reads the existing links once, before writing anything", async () => {
+    rows = [primaryLink(), secondLink()];
+
+    await replace([
+      { url: PRIMARY },
+      { url: SECOND, label: "Read the guide" },
+    ]);
+
+    expect(ops[0]).toBe("read");
+    expect(ops.filter((op) => op === "read")).toHaveLength(1);
+  });
+
+  it("renumbers the links it keeps to close a gap", async () => {
+    rows = [
+      primaryLink(),
+      link({ id: "link_c", label: "Third", destinationUrl: THIRD, position: 2 }),
+    ];
+
+    await replace([
+      { url: PRIMARY },
+      { url: SECOND, label: "Read the guide" },
+    ]);
+
+    expect(buttons()).toEqual([
+      { position: 0, label: "Primary campaign link", destinationUrl: PRIMARY },
+      { position: 1, label: "Read the guide", destinationUrl: SECOND },
+    ]);
   });
 });
