@@ -7,6 +7,24 @@ import { generateTrackedLinkSlug } from "@/lib/tracking/server";
 // stores its button title in `label`.
 export const PRIMARY_LINK_LABEL = "Primary campaign link";
 export const DEFAULT_LINK_BUTTON_LABEL = "Open link";
+// Meta allows three buttons in a DM, so a campaign tracks at most three links.
+export const MAX_CAMPAIGN_LINKS = 3;
+
+type CampaignLinkInput = { url: string; label?: string | null };
+
+function assertCampaignLinkLimit(links: { length: number }) {
+  if (links.length > MAX_CAMPAIGN_LINKS) {
+    throw new Error(
+      `A campaign allows at most ${MAX_CAMPAIGN_LINKS} tracked links`
+    );
+  }
+}
+
+function campaignLinkLabel(link: CampaignLinkInput, position: number) {
+  return position === 0
+    ? PRIMARY_LINK_LABEL
+    : link.label?.trim() || DEFAULT_LINK_BUTTON_LABEL;
+}
 
 type LinkFields = {
   // For each URL: a URL sets the link, an empty string removes it, and null or
@@ -50,6 +68,29 @@ export function buildInitialCampaignLinks({
   }
 
   return links.map((link, position) => ({ ...link, position }));
+}
+
+/**
+ * The tracked links for a new campaign built from an ordered list of URLs,
+ * where the position in the list is the button order. The first link's title is
+ * stored on the campaign, so its label is only a placeholder.
+ */
+export function buildCampaignLinksFromList({
+  workspaceId,
+  links,
+}: {
+  workspaceId: string;
+  links: CampaignLinkInput[];
+}) {
+  assertCampaignLinkLimit(links);
+
+  return links.map((link, position) => ({
+    workspaceId,
+    slug: generateTrackedLinkSlug(),
+    label: campaignLinkLabel(link, position),
+    destinationUrl: link.url,
+    position,
+  }));
 }
 
 type StoredLink = { id: string; position: number };
@@ -159,5 +200,69 @@ export async function syncCampaignLinks(
         data: { position },
       });
     }
+  }
+}
+
+/**
+ * Replace a campaign's tracked links with an ordered list, where the list
+ * index is the button position. Links at positions that already exist are
+ * updated in place, so they keep their id, slug and clicks; links past the end
+ * of the list are deleted.
+ *
+ * The links are read once, before anything is written, from their positions
+ * alone. Every change then targets a link by id, so a write that moves a row
+ * cannot change which link the next write touches.
+ *
+ * Call it in the same transaction as the campaign update, after it. That
+ * update locks the campaign row until the transaction ends, so two saves of one
+ * campaign run one after the other and cannot both create the same missing link.
+ */
+export async function replaceCampaignLinks(
+  tx: Prisma.TransactionClient,
+  {
+    workspaceId,
+    automationId,
+    links,
+  }: {
+    workspaceId: string;
+    automationId: string;
+    links: CampaignLinkInput[];
+  }
+) {
+  assertCampaignLinkLimit(links);
+
+  const existing = await tx.trackedLink.findMany({
+    where: { automationId },
+    orderBy: TRACKED_LINK_ORDER,
+    select: { id: true, position: true },
+  });
+
+  for (const [position, link] of links.entries()) {
+    const data = {
+      destinationUrl: link.url,
+      label: campaignLinkLabel(link, position),
+    };
+    const current = existing[position];
+
+    if (current) {
+      await tx.trackedLink.update({
+        where: { id: current.id },
+        data: current.position === position ? data : { ...data, position },
+      });
+    } else {
+      await tx.trackedLink.create({
+        data: {
+          workspaceId,
+          automationId,
+          slug: generateTrackedLinkSlug(),
+          ...data,
+          position,
+        },
+      });
+    }
+  }
+
+  for (const link of existing.slice(links.length)) {
+    await tx.trackedLink.delete({ where: { id: link.id } });
   }
 }
