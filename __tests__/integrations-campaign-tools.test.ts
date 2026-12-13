@@ -130,6 +130,21 @@ function createdData() {
     .data as CreatedCampaignData;
 }
 
+/** Evaluate the scalar and `{ not }` filters the tools send to `findMany`. */
+function filterCampaigns(
+  rows: Record<string, unknown>[],
+  where: Record<string, unknown>
+) {
+  return rows.filter((row) =>
+    Object.entries(where).every(([field, value]) => {
+      if (value && typeof value === "object" && "not" in value) {
+        return row[field] !== (value as { not: unknown }).not;
+      }
+      return row[field] === value;
+    })
+  );
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   mockPrisma.workspace.findUnique.mockResolvedValue({ id: WORKSPACE });
@@ -423,9 +438,39 @@ describe("create_campaign duplicate post warnings", () => {
         workspaceId: WORKSPACE,
         instagramAccountId: ACCOUNT,
         postId: "post_1",
+        id: { not: CAMPAIGN },
       },
       select: { id: true, name: true },
     });
+    expect(result.warnings).toEqual([
+      'Post post_1 is already used by campaign "Other campaign" (other)',
+    ]);
+  });
+
+  it("does not warn about the campaign it just created", async () => {
+    const rows = [
+      {
+        id: CAMPAIGN,
+        workspaceId: WORKSPACE,
+        instagramAccountId: ACCOUNT,
+        postId: "post_1",
+        name: "Launch",
+      },
+      {
+        id: "other",
+        workspaceId: WORKSPACE,
+        instagramAccountId: ACCOUNT,
+        postId: "post_1",
+        name: "Other campaign",
+      },
+    ];
+    mockPrisma.automation.findMany.mockImplementation(
+      async ({ where }: { where: Record<string, unknown> }) =>
+        filterCampaigns(rows, where)
+    );
+
+    const result = await createCampaignTool(context, createArgs());
+
     expect(result.warnings).toEqual([
       'Post post_1 is already used by campaign "Other campaign" (other)',
     ]);
@@ -571,6 +616,70 @@ describe("update_campaign", () => {
     await expect(
       updateCampaignTool(context, { id: CAMPAIGN, deliveryMode: "click_to_reveal" })
     ).rejects.toThrow("click_to_reveal needs at least one tracked link");
+    expect(mockPrisma.automation.update).not.toHaveBeenCalled();
+  });
+
+  it("rejects removing every link from a stored click_to_reveal campaign", async () => {
+    mockPrisma.automation.findFirst.mockResolvedValue(
+      campaignRow({
+        _count: { trackedLinks: 1 },
+        openingDmEnabled: true,
+        openingDmMessage: "Thanks for commenting!",
+        openingDmButtonLabel: "Send me the link",
+      })
+    );
+
+    await expect(
+      updateCampaignTool(context, { id: CAMPAIGN, links: [] })
+    ).rejects.toThrow("click_to_reveal needs at least one tracked link");
+    expect(mockPrisma.automation.update).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      "openingDmMessage",
+      { openingDmMessage: "a".repeat(700) },
+      "opening DM message is 700 characters",
+    ],
+    [
+      "openingDmButtonLabel",
+      { openingDmButtonLabel: "a".repeat(30) },
+      "opening DM button label is 30 characters",
+    ],
+  ])(
+    "rejects a stored %s over Meta's limit when moving to click_to_reveal",
+    async (_name, stored, message) => {
+      mockPrisma.automation.findFirst.mockResolvedValue(
+        campaignRow({
+          _count: { trackedLinks: 1 },
+          openingDmEnabled: true,
+          openingDmMessage: "Thanks for commenting!",
+          openingDmButtonLabel: "Send me the link",
+          ...stored,
+        })
+      );
+
+      await expect(
+        updateCampaignTool(context, {
+          id: CAMPAIGN,
+          deliveryMode: "click_to_reveal",
+        })
+      ).rejects.toThrow(message);
+      expect(mockPrisma.automation.update).not.toHaveBeenCalled();
+    }
+  );
+
+  it("explains that the stored dmMessage is too long when the patch does not touch it", async () => {
+    mockPrisma.automation.findFirst.mockResolvedValue(
+      campaignRow({
+        _count: { trackedLinks: 1 },
+        dmMessage: "a".repeat(700),
+      })
+    );
+
+    await expect(
+      updateCampaignTool(context, { id: CAMPAIGN, name: "Renamed" })
+    ).rejects.toThrow("The stored dmMessage is 700 characters");
     expect(mockPrisma.automation.update).not.toHaveBeenCalled();
   });
 
