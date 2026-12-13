@@ -232,6 +232,26 @@ describe("tool advertisement by scope", () => {
     });
   });
 
+  it("declares http(s)-only URLs in the write input schemas", () => {
+    const tools = Object.fromEntries(
+      listTools(writeContext).map((tool) => [tool.name, tool])
+    );
+    const urlSchema = {
+      type: "string",
+      format: "uri",
+      pattern: "^https?://",
+      maxLength: 2048,
+    };
+    for (const name of ["create_campaign", "update_campaign"]) {
+      expect(tools[name].inputSchema).toMatchObject({
+        properties: {
+          postUrl: urlSchema,
+          links: { items: { properties: { url: urlSchema } } },
+        },
+      });
+    }
+  });
+
   it("describes read-only capabilities and lists five tools over JSON-RPC", async () => {
     expect((await rpcResult(await mcp(initialize()))).instructions).toBe(READ_INSTRUCTIONS);
     expect((await rpcResult(await mcp(rpc(2, "tools/list")))).tools).toHaveLength(5);
