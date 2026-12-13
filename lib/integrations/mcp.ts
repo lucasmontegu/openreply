@@ -66,7 +66,12 @@ const linkListSchema = {
   items: {
     type: "object",
     properties: {
-      url: { type: "string", maxLength: 2048 },
+      url: {
+        type: "string",
+        format: "uri",
+        pattern: "^https?://",
+        maxLength: 2048,
+      },
       label: { type: "string", minLength: 1, maxLength: 20 },
     },
     required: ["url"],
@@ -79,7 +84,12 @@ const writeProperties = {
   goal: { type: "string", minLength: 1, maxLength: 120 },
   postScope: { type: "string", enum: ["specific", "any", "next_reel"] },
   postId: { type: "string", minLength: 1, maxLength: 100 },
-  postUrl: { type: "string", maxLength: 2048 },
+  postUrl: {
+    type: "string",
+    format: "uri",
+    pattern: "^https?://",
+    maxLength: 2048,
+  },
   keywords: {
     type: "array",
     items: { type: "string", minLength: 1, maxLength: 50 },
