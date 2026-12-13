@@ -164,6 +164,7 @@ export type ExistingCampaignForTool = {
   id: string;
   postId: string | null;
   dmMessage: string;
+  openingDmEnabled: boolean;
   openingDmMessage: string | null;
   openingDmButtonLabel: string | null;
   _count: { trackedLinks: number };
@@ -178,6 +179,8 @@ const POST_ID_REQUIRED_MESSAGE = 'postScope "specific" needs a postId';
 const DM_MESSAGE_TOO_LONG_MESSAGE =
   "dmMessage must be 640 characters or fewer when the campaign sends link buttons";
 const DM_MESSAGE_WITH_LINKS_MAX = 640;
+const OPENING_DM_MESSAGE_MAX = 640;
+const OPENING_DM_BUTTON_MAX = 20;
 
 /** Explicit text beats stored text, which beats the locale default. */
 function pickText(
@@ -185,6 +188,33 @@ function pickText(
   ...candidates: (string | null | undefined)[]
 ) {
   return candidates.map((value) => value?.trim()).find(Boolean) ?? fallback;
+}
+
+/**
+ * The opening DM the worker would send right now, using the same condition as
+ * `useOpeningDm`: enabled with both texts present.
+ */
+function storedDeliveryMode(existing?: ExistingCampaignForTool) {
+  return existing?.openingDmEnabled === true &&
+    Boolean(existing.openingDmMessage?.trim()) &&
+    Boolean(existing.openingDmButtonLabel?.trim())
+    ? "click_to_reveal"
+    : "direct";
+}
+
+// The worker truncates these to fit Meta, so an update that would keep an
+// oversized stored value has to say which field is too long and how to fix it.
+function assertOpeningDmFits(message: string, label: string) {
+  if (message.length > OPENING_DM_MESSAGE_MAX) {
+    throw new ApiError(
+      `The stored opening DM message is ${message.length} characters; Meta allows at most ${OPENING_DM_MESSAGE_MAX}. Send a shorter openingDmMessage with this update.`
+    );
+  }
+  if (label.length > OPENING_DM_BUTTON_MAX) {
+    throw new ApiError(
+      `The stored opening DM button label is ${label.length} characters; Meta allows at most ${OPENING_DM_BUTTON_MAX}. Send a shorter openingDmButtonLabel with this update.`
+    );
+  }
 }
 
 /**
@@ -252,26 +282,51 @@ export function toServiceInput(
       ? normalizedLinks.length
       : (existing?._count.trackedLinks ?? 0);
 
+  // A patch without deliveryMode keeps the stored mode. Both the link rule and
+  // the text limits apply to the campaign as it will be left, not only to the
+  // fields the patch names.
+  const effectiveDeliveryMode = deliveryMode ?? storedDeliveryMode(existing);
+
+  if (effectiveDeliveryMode === "click_to_reveal" && effectiveLinkCount < 1) {
+    throw new ApiError(CLICK_TO_REVEAL_WITHOUT_LINKS_MESSAGE);
+  }
+
   if (deliveryMode === "click_to_reveal") {
-    if (effectiveLinkCount < 1) {
-      throw new ApiError(CLICK_TO_REVEAL_WITHOUT_LINKS_MESSAGE);
-    }
+    const message = pickText(
+      locale.openingDmMessage,
+      openingDmMessage,
+      existing?.openingDmMessage
+    );
+    const label = pickText(
+      locale.openingDmButtonLabel,
+      openingDmButtonLabel,
+      existing?.openingDmButtonLabel
+    );
+    assertOpeningDmFits(message, label);
     Object.assign(serviceInput, {
       openingDmEnabled: true,
-      openingDmMessage: pickText(
-        locale.openingDmMessage,
-        openingDmMessage,
-        existing?.openingDmMessage
-      ),
-      openingDmButtonLabel: pickText(
-        locale.openingDmButtonLabel,
-        openingDmButtonLabel,
-        existing?.openingDmButtonLabel
-      ),
+      openingDmMessage: message,
+      openingDmButtonLabel: label,
     });
   } else if (deliveryMode === "direct") {
     // The service clears the opening DM texts for a disabled opening DM.
     serviceInput.openingDmEnabled = false;
+  } else if (
+    effectiveDeliveryMode === "click_to_reveal" &&
+    (openingDmMessage !== undefined || openingDmButtonLabel !== undefined)
+  ) {
+    // Editing one text of an existing click_to_reveal campaign still has to
+    // leave both inside Meta's limits, using the stored value for the other.
+    const message = pickText(existing?.openingDmMessage ?? "", openingDmMessage);
+    const label = pickText(
+      existing?.openingDmButtonLabel ?? "",
+      openingDmButtonLabel
+    );
+    assertOpeningDmFits(message, label);
+    Object.assign(serviceInput, {
+      openingDmMessage: message,
+      openingDmButtonLabel: label,
+    });
   } else {
     if (openingDmMessage !== undefined) {
       serviceInput.openingDmMessage = openingDmMessage;
@@ -290,7 +345,11 @@ export function toServiceInput(
     effectiveLinkCount >= 1 &&
     effectiveDmMessage.length > DM_MESSAGE_WITH_LINKS_MAX
   ) {
-    throw new ApiError(DM_MESSAGE_TOO_LONG_MESSAGE);
+    throw new ApiError(
+      input.dmMessage === undefined
+        ? `The stored dmMessage is ${effectiveDmMessage.length} characters; Meta allows at most ${DM_MESSAGE_WITH_LINKS_MAX} when the campaign sends link buttons. Send a shorter dmMessage with this update.`
+        : DM_MESSAGE_TOO_LONG_MESSAGE
+    );
   }
 
   return serviceInput;
@@ -376,6 +435,9 @@ export async function createCampaignTool(
     workspaceId: context.workspaceId,
     instagramAccountId: campaign.instagramAccountId,
     postId: campaign.postId,
+    // The campaign just created already carries this post, so it is not a
+    // duplicate of itself.
+    excludeId: created.id,
   });
   return { campaign, warnings };
 }
@@ -393,6 +455,7 @@ export async function updateCampaignTool(
       id: true,
       postId: true,
       dmMessage: true,
+      openingDmEnabled: true,
       openingDmMessage: true,
       openingDmButtonLabel: true,
       _count: { select: { trackedLinks: true } },
