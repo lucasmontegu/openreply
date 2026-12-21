@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/db/client";
+import { DEFAULT_LINK_BUTTON_LABEL } from "@/lib/campaigns/links";
 import { TRACKED_LINK_ORDER } from "@/lib/tracking/link-order";
 import { ApiError } from "./http";
 import { requireScope, type ServiceContext } from "./auth";
@@ -24,6 +25,7 @@ export async function getCampaign(context: ServiceContext, id: string) {
     select: {
       ...summarySelect, wholeWordMatch: true, dmTriggerEnabled: true,
       openingDmEnabled: true, openingDmMessage: true, openingDmButtonLabel: true,
+      openingDmReadFallback: true,
       linkButtonLabel: true, requireFollow: true, followPromptMessage: true,
       followPromptButtonLabel: true, followUpEnabled: true, followUpMessage: true,
       followUpDelayMinutes: true, publicReplyEnabled: true, publicReplyMessage: true,
@@ -36,10 +38,27 @@ export async function getCampaign(context: ServiceContext, id: string) {
   });
   if (!campaign) throw new ApiError("Campaign not found", 404);
   const [primary, secondary] = campaign.trackedLinks;
+  // The opening DM is only used when the worker would actually send one; this
+  // mirrors `useOpeningDm` in `lib/queue/dm-worker.ts`.
+  const clickToReveal =
+    campaign.openingDmEnabled &&
+    Boolean(campaign.openingDmMessage) &&
+    Boolean(campaign.openingDmButtonLabel);
   return {
-    ...campaign, trackedDestinationUrl: primary?.destinationUrl ?? null,
+    ...campaign,
+    trackedDestinationUrl: primary?.destinationUrl ?? null,
     secondaryDestinationUrl: secondary?.destinationUrl ?? null,
     secondaryButtonLabel: secondary?.label ?? null,
+    postScope: campaign.matchAnyPost ? "any" : campaign.pendingNextReel ? "next_reel" : "specific",
+    deliveryMode: clickToReveal ? "click_to_reveal" : "direct",
+    // The resolved button titles mirror `buildLinkButtons` in
+    // `lib/queue/dm-worker.ts`: the first button uses the campaign label, later
+    // ones use their own stored label. Kept within Meta's 20-character title.
+    links: campaign.trackedLinks.slice(0, 3).map((link, index) => ({
+      position: index,
+      url: link.destinationUrl,
+      label: ((index === 0 ? campaign.linkButtonLabel : link.label) || link.label || DEFAULT_LINK_BUTTON_LABEL).slice(0, 20),
+    })),
   };
 }
 
